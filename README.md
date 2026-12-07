@@ -13,7 +13,7 @@ No CUDA. Two small patches, a handful of environment variables, and a container 
 | Restore that document from disk | **1.8 s** (first answer 0.9 s later) |
 | Quality vs unpatched baseline | same: 27/28, 28/28, 28/28 on both |
 
-No speculative decoding. Full tables and how each number was measured: [RESULTS.md](RESULTS.md).
+Those numbers use no speculative decoding. Optional: up to ~98 tok/s on code with MTP, see [Speculative decoding](#optional-speculative-decoding-patch-04). Full tables and how each number was measured: [RESULTS.md](RESULTS.md).
 
 ---
 
@@ -139,17 +139,21 @@ Correctness after patching: `MUL_MAT` 2479/2479 (at FG 64, 256, 1024, 4096), `MU
 
 Without Patch 04, `ggml-sycl` drops all 120 MoE `MUL_MAT_ID` ops out of its fused `MMVQ` decode kernel the moment batch size hits `n >= 2`, adding ~7 ms per verification step and making prose speculative decoding slower than baseline. Setting `GGML_SYCL_MMID_MMVQ_MAX_N=8` keeps small verify batches (`n <= 8`) on the fused MMVQ path.
 
+Upstream: the same fix was found on its own and is in review as [llama.cpp PR #33903](https://github.com/ggml-org/llama.cpp/pull/33903) (fixed at 8, no env var, plus new tests). We tested it on the B70 against Patch 04: same perplexity (7.7298), same quality (83/84), and speed within run-to-run noise. Once it merges, use upstream and drop Patch 04.
+
 5-rep warm medians on 1x Intel Arc Pro B70 (`-c 32768`, `n=256`, `temp=0.7`):
 
 | config | code median (peak) | vs baseline | prose median | vs baseline |
 |---|---:|---:|---:|---:|
 | Baseline (`--spec-type none`, `MAX_N=1`) | 73.1–74.4 tok/s | — | 71.6–72.5 tok/s | — |
-| **MTP `Q4_K_M`, `n_max=2`, `MAX_N=8`** *(daily driver)* | **98.0 tok/s** (100.6) | **+34.1%** | **75.7 tok/s** | **+5.8%** |
-| MTP `Q4_K_M`, `n_max=1`, `MAX_N=8` | 89.7 tok/s (94.2) | +22.8% | **76.8 tok/s** | **+7.3%** |
+| **MTP `Q4_K_M`, `n_max=2`, `MAX_N=8`** *(best for code)* | **98.0 tok/s** (100.6) | **+34.1%** | 69.6–75.7 tok/s (2 runs) | within noise |
+| MTP `Q4_K_M`, `n_max=1`, `MAX_N=8` *(best all-round)* | 89.7 tok/s (94.2) | +22.8% | **76.8 tok/s** | **+7.3%** |
 | **DFlash2 `Q8_0`, `n_max=3`, `MAX_N=8`** *(peak code)* | **112.6 tok/s** (127.8) | **+51.4%** | 65.1 tok/s | -10.3% |
 | DFlash2 `Q8_0`, `n_max=3`, `MAX_N=1` *(no Patch 04)* | 87.6 tok/s (104.3) | +17.8% | 56.4 tok/s | -22.2% |
 
-- **MTP `Q4_K_M`** (`1.2 GB`): quantized from `mtp-Qwen4-35B-A3B-Q8_0.gguf` via `llama-quantize --allow-requantize ... Q4_K_M`, run with `-e GGML_SYCL_MMID_MMVQ_MAX_N=8` and `--spec-type draft-mtp -md <mtp.gguf> -ngld 99 --spec-draft-n-max 2`.
+Re-run a day later with the same commands: MTP `n_max=2` code 97.3, prose **69.6** (below baseline); MTP `n_max=1` code 93.8, prose 80.7; DFlash2 code 110.9, prose 68.6. The code gains repeat. The `n_max=2` prose gain did not: prose numbers move about 5 tok/s run to run at `temp=0.7`. `n_max=1` beat baseline on prose in both runs, so use it for mixed chat and `n_max=2` or DFlash2 for code.
+
+- **MTP `Q4_K_M`** (`1.2 GB`): quantized from [`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/85a51187d937d87d799be9a10fa30732ee31432c/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf) (unsloth/Qwen4-35B-A3B-GGUF, commit `85a5118`, sha256 `397b01d2...b571f89`) via `llama-quantize --allow-requantize ... Q4_K_M`, run with `-e GGML_SYCL_MMID_MMVQ_MAX_N=8` and `--spec-type draft-mtp -md <mtp.gguf> -ngld 99 --spec-draft-n-max 2`.
 - **DFlash2 `Q8_0`** (`412 MB`): [foobarbif/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF) (`RadixArk/Qwen4-35B-A3B-Dflash2`), run with `-e GGML_SYCL_MMID_MMVQ_MAX_N=8` and `--spec-type draft-dflash2 -md <dflash2.gguf> -ngld 99`.
 
 > **Stability & output-equivalence disclosure (audited):** Output-equivalence is **NOT** preserved. At greedy temperature 0 (seed 42) the model is deterministic per-build, but the `MAX_N=8` mmvq kernel produces different output than the baseline `MAX_N=1` kernel on the same prompts (~10–40% of tokens match before divergence), and the MTP draft path adds further divergence (worse on arithmetic). Task quality is preserved: 3x 28-case `131K` quality set (`temp=0.7`, `q8_0` KV, `SPARSE_FA=1`) scored **83/84** on MTP `n_max=2` + `MAX_N=8` (`24/24` math, `15/15` tool, `9/9` honesty, `27/27` needle at 16K/64K/120K; one stochastic `temp=0.7` format miss) vs **84/84** baseline, and perplexity (`-b 4 -ub 4`) measured **7.73 vs 7.70** (±0.63, within noise). **This speedup does not produce token-identical output.** Use it where output determinism isn't required; do not claim equivalence.

@@ -139,19 +139,22 @@ Correctness after patching: `MUL_MAT` 2479/2479 (at FG 64, 256, 1024, 4096), `MU
 
 Without Patch 04, `ggml-sycl` drops all 120 MoE `MUL_MAT_ID` ops out of its fused `MMVQ` decode kernel the moment batch size hits `n >= 2`, adding ~7 ms per verification step and making prose speculative decoding slower than baseline. Setting `GGML_SYCL_MMID_MMVQ_MAX_N=8` keeps small verify batches (`n <= 8`) on the fused MMVQ path.
 
-Upstream: the same fix was found on its own and is in review as [llama.cpp PR #33903](https://github.com/ggml-org/llama.cpp/pull/33903) (fixed at 8, no env var, plus new tests). We tested it on the B70 against Patch 04: same perplexity (7.7298), same quality (83/84), and speed within run-to-run noise. Once it merges, use upstream and drop Patch 04.
+Upstream: the same fix was found on its own and is in review as [llama.cpp PR #33903](https://github.com/ggml-org/llama.cpp/pull/33903) (fixed at 8, no env var, plus new tests). We tested it on the B70 against Patch 04: same perplexity (7.7298), same quality (83/84), and its speed (one run, rows below) falls inside the spread of our own runs. Once it merges, use upstream and drop Patch 04. Related upstream reports: MTP showed no gain or a net loss on Arc in [#23533](https://github.com/ggml-org/llama.cpp/issues/23533) and [#32324](https://github.com/ggml-org/llama.cpp/issues/32324) (A770); this fallback is one reason.
 
-5-rep warm medians on 1x Intel Arc Pro B70 (`-c 32768`, `n=256`, `temp=0.7`):
+1x Intel Arc Pro B70, `-c 32768`, `n=256`, `temp=0.7`. Each run = a fresh server launch with 5 warm reps. Speed = median of the run medians, with min-max across every rep of every run. **Faster** means every run's median beat the best single baseline rep (74.97 code, 72.67 prose); anything else is **within noise**.
 
-| config | code median (peak) | vs baseline | prose median | vs baseline |
-|---|---:|---:|---:|---:|
-| Baseline (`--spec-type none`, `MAX_N=1`) | 73.1–74.4 tok/s | — | 71.6–72.5 tok/s | — |
-| **MTP `Q4_K_M`, `n_max=2`, `MAX_N=8`** *(best for code)* | **98.0 tok/s** (100.6) | **+34.1%** | 69.6–75.7 tok/s (2 runs) | within noise |
-| MTP `Q4_K_M`, `n_max=1`, `MAX_N=8` *(best all-round)* | 89.7 tok/s (94.2) | +22.8% | **76.8 tok/s** | **+7.3%** |
-| **DFlash2 `Q8_0`, `n_max=3`, `MAX_N=8`** *(peak code)* | **112.6 tok/s** (127.8) | **+51.4%** | 65.1 tok/s | -10.3% |
-| DFlash2 `Q8_0`, `n_max=3`, `MAX_N=1` *(no Patch 04)* | 87.6 tok/s (104.3) | +17.8% | 56.4 tok/s | -22.2% |
+| config | runs | code tok/s | prose tok/s | result |
+|---|---:|---|---|---|
+| Baseline (`--spec-type none`) | 5 | 73.1 (71.9-75.0) | 72.0 (70.9-72.7) | - |
+| **MTP `Q4_K_M`, `n_max=1`, `MAX_N=8`** *(best all-round)* | 2 | **91.8** (59.7-96.1); runs 89.7, 93.8 | **78.7** (76.1-82.0); runs 76.8, 80.7 | faster on code AND prose |
+| MTP `Q4_K_M`, `n_max=2`, `MAX_N=8` | 2 | **97.6** (93.0-103.3); runs 98.0, 97.3 | 72.6 (67.8-83.2); runs 75.7, 69.6 | faster on code, prose within noise |
+| **DFlash2 `Q8_0`, `n_max=3`, `MAX_N=8`** *(fastest code)* | 3 | **110.9** (60.0-127.8); runs 112.6, 110.9, 110.8 | 65.1 (45.7-71.6); runs 65.1, 68.6, 64.3 | faster on code, slower on prose |
+| DFlash2 `Q8_0`, `n_max=3`, `MAX_N=1` *(no Patch 04)* | 2 | 94.7 (75.6-104.3); runs 87.6, 101.8 | 56.0 (54.2-61.6); runs 56.4, 55.6 | faster on code, slower on prose |
+| DFlash2 `Q4_K_M` (230 MB), `n_max=3`, `MAX_N=8` | 1 | 109.7 (108.2-125.5) | 64.3 (62.1-67.8) | one run, not repeated |
+| Upstream PR #33903, MTP `n_max=1` | 1 | 89.2 (85.6-93.0) | 76.9 (75.9-80.7) | one run, not repeated |
+| Upstream PR #33903, MTP `n_max=2` | 1 | 100.4 (95.8-116.0) | 76.6 (75.5-80.0) | one run, not repeated |
 
-Re-run a day later with the same commands: MTP `n_max=2` code 97.3, prose **69.6** (below baseline); MTP `n_max=1` code 93.8, prose 80.7; DFlash2 code 110.9, prose 68.6. The code gains repeat. The `n_max=2` prose gain did not: prose numbers move about 5 tok/s run to run at `temp=0.7`. `n_max=1` beat baseline on prose in both runs, so use it for mixed chat and `n_max=2` or DFlash2 for code.
+The low ends of some ranges (59.7, 60.0, 45.7) are single slow reps; the run medians are what repeat. Prose gains depend on how many drafted tokens get accepted, which swings a lot at `temp=0.7`. Use MTP `n_max=1` for mixed chat, DFlash2 or MTP `n_max=2` for code. A smaller DFlash2 (`Q4_K_M`) saves 182 MB but did not help prose: the limit is acceptance, not draft size.
 
 - **MTP `Q4_K_M`** (`1.2 GB`): quantized from [`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/85a51187d937d87d799be9a10fa30732ee31432c/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf) (unsloth/Qwen4-35B-A3B-GGUF, commit `85a5118`, sha256 `397b01d2...b571f89`) via `llama-quantize --allow-requantize ... Q4_K_M`, run with `-e GGML_SYCL_MMID_MMVQ_MAX_N=8` and `--spec-type draft-mtp -md <mtp.gguf> -ngld 99 --spec-draft-n-max 2`.
 - **DFlash2 `Q8_0`** (`412 MB`): [foobarbif/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF) (`RadixArk/Qwen4-35B-A3B-Dflash2`), run with `-e GGML_SYCL_MMID_MMVQ_MAX_N=8` and `--spec-type draft-dflash2 -md <dflash2.gguf> -ngld 99`.

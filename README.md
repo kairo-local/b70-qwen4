@@ -131,8 +131,28 @@ Only one profile runs at a time. `run.sh` replaces the old one.
 | `01-im2col-1d-tiled.patch` | Shared-memory tiled kernel for Qwen4's 1D conv state (`IM2COL`). | +1.2% prefill (the op is ~2.5% of the time). Passes `test-backend-ops` 113/113. |
 | `02-fg-max-n-env-knob.patch` | Turns the fused dequant GEMM width cap into an env var (`GGML_SYCL_FG_MAX_N`, default 64). | No change at the default. Lets you test other widths without rebuilding. |
 | `03-optional-op-profiler.patch` | Per-op GPU timing, off unless `GGML_SYCL_OP_PROFILE=1`. | None when off. Useful for finding the next slow op. |
+| `04-sycl-small-batch-mmid-mmvq.patch` | Extends fused MoE `MUL_MAT_ID` MMVQ kernel to small batches (`GGML_SYCL_MMID_MMVQ_MAX_N`, default `1`). | None at default (`1`). At `8`: cuts `n=2..8` verify latency by **27–30%** at `d=256` (`23.0 → 16.3 ms` at `pp2`), **23.6%** at 32K, **11.0–11.4%** at 128K. Passes `test-backend-ops -o MUL_MAT_ID` 1116/1116 (planted-broken control fails 211/1116). |
 
-Correctness after patching: `MUL_MAT` 2479/2479 (at FG 64, 256, 1024, 4096), `MUL_MAT_ID` 1116/1116, `IM2COL` 113/113.
+Correctness after patching: `MUL_MAT` 2479/2479 (at FG 64, 256, 1024, 4096), `MUL_MAT_ID` 1116/1116 (at `MMID_MMVQ_MAX_N=1` and `8`), `IM2COL` 113/113.
+
+## Optional: Speculative decoding (Patch 04)
+
+Without Patch 04, `ggml-sycl` drops all 120 MoE `MUL_MAT_ID` ops out of its fused `MMVQ` decode kernel the moment batch size hits `n >= 2`, adding ~7 ms per verification step and making prose speculative decoding slower than baseline. Setting `GGML_SYCL_MMID_MMVQ_MAX_N=8` keeps small verify batches (`n <= 8`) on the fused MMVQ path.
+
+5-rep warm medians on 1x Intel Arc Pro B70 (`-c 32768`, `n=256`, `temp=0.7`):
+
+| config | code median (peak) | vs baseline | prose median | vs baseline |
+|---|---:|---:|---:|---:|
+| Baseline (`--spec-type none`, `MAX_N=1`) | 73.1–74.4 tok/s | — | 71.6–72.5 tok/s | — |
+| **MTP `Q4_K_M`, `n_max=2`, `MAX_N=8`** *(daily driver)* | **98.0 tok/s** (100.6) | **+34.1%** | **75.7 tok/s** | **+5.8%** |
+| MTP `Q4_K_M`, `n_max=1`, `MAX_N=8` | 89.7 tok/s (94.2) | +22.8% | **76.8 tok/s** | **+7.3%** |
+| **DFlash2 `Q8_0`, `n_max=3`, `MAX_N=8`** *(peak code)* | **112.6 tok/s** (127.8) | **+51.4%** | 65.1 tok/s | -10.3% |
+| DFlash2 `Q8_0`, `n_max=3`, `MAX_N=1` *(no Patch 04)* | 87.6 tok/s (104.3) | +17.8% | 56.4 tok/s | -22.2% |
+
+- **MTP `Q4_K_M`** (`1.2 GB`): quantized from `mtp-Qwen4-35B-A3B-Q8_0.gguf` via `llama-quantize --allow-requantize ... Q4_K_M`, run with `-e GGML_SYCL_MMID_MMVQ_MAX_N=8` and `--spec-type draft-mtp -md <mtp.gguf> -ngld 99 --spec-draft-n-max 2`.
+- **DFlash2 `Q8_0`** (`412 MB`): [foobarbif/Qwen4-35B-A3B-DFlash2-GGUF](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF) (`RadixArk/Qwen4-35B-A3B-Dflash2`), run with `-e GGML_SYCL_MMID_MMVQ_MAX_N=8` and `--spec-type draft-dflash2 -md <dflash2.gguf> -ngld 99`.
+
+> **Stability & output-equivalence disclosure (audited):** Output-equivalence is **NOT** preserved. At greedy temperature 0 (seed 42) the model is deterministic per-build, but the `MAX_N=8` mmvq kernel produces different output than the baseline `MAX_N=1` kernel on the same prompts (~10–40% of tokens match before divergence), and the MTP draft path adds further divergence (worse on arithmetic). Task quality is preserved: 3x 28-case `131K` quality set (`temp=0.7`, `q8_0` KV, `SPARSE_FA=1`) scored **83/84** on MTP `n_max=2` + `MAX_N=8` (`24/24` math, `15/15` tool, `9/9` honesty, `27/27` needle at 16K/64K/120K; one stochastic `temp=0.7` format miss) vs **84/84** baseline, and perplexity (`-b 4 -ub 4`) measured **7.73 vs 7.70** (±0.63, within noise). **This speedup does not produce token-identical output.** Use it where output determinism isn't required; do not claim equivalence.
 
 ## 500K documents: read once, reload in seconds
 
@@ -154,7 +174,7 @@ Step 4 is the trap: if you send only the question, the server sees a different p
 ## Not tested
 
 - **Reasoning over long documents.** At 106K-474K we tested fact lookup (needle recall: all passed), not summaries or multi-step reasoning.
-- Speculative decoding (MTP, n-gram) on this build.
+- Speculative decoding with n-gram or past 128K context.
 - Multiple users at once (`-np > 1`).
 - Context past 512K (q4_0 KV should go further, untested).
 - Other quants.

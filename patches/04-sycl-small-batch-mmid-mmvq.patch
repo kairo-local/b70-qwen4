@@ -1,0 +1,432 @@
+--- a/ggml/src/ggml-sycl/mmvq.hpp
++++ b/ggml/src/ggml-sycl/mmvq.hpp
+@@ -44,7 +44,11 @@
+     size_t             expert_weight_stride, // bytes between experts in vx_base
+     size_t             dst_row_stride,       // bytes between dst rows
+     size_t             src1_row_stride,      // 0 = shared src1, else per-expert stride in bytes
+-    dpct::queue_ptr    stream);
++    dpct::queue_ptr    stream,
++    int                n_tokens = 1,
++    size_t             ids_row_stride = 0,
++    size_t             dst_tok_stride = 0,
++    size_t             src1_tok_stride = 0);
+ 
+ // Reorder (SoA) variant of the fused MoE expert GEMV.
+ // vx_base: each expert slice (stride expert_weight_stride == src0->nb[2]) is a self-contained reorder/SoA layout.
+@@ -61,7 +65,11 @@
+     size_t             expert_weight_stride,
+     size_t             dst_row_stride,
+     size_t             src1_row_stride,
+-    dpct::queue_ptr    stream);
++    dpct::queue_ptr    stream,
++    int                n_tokens = 1,
++    size_t             ids_row_stride = 0,
++    size_t             dst_tok_stride = 0,
++    size_t             src1_tok_stride = 0);
+ 
+ // Fused dense-FFN GEMV: writes glu(gate . y, up . y) instead of the two mat-vec results.
+ // vx / vgate must share shape, stride and reorder layout. Returns false if unhandled.
+--- a/ggml/src/ggml-sycl/mmvq.cpp
++++ b/ggml/src/ggml-sycl/mmvq.cpp
+@@ -2668,13 +2668,17 @@
+     const int ncols, const int nrows,
+     const size_t expert_weight_stride, const size_t dst_row_stride,
+     const size_t src1_row_stride,
++    const size_t ids_row_stride, const size_t dst_tok_stride,
++    const size_t src1_tok_stride,
+     const sycl::nd_item<3> & item_ct1) {
+ 
++    const int tok_idx    = item_ct1.get_group(0);
+     const int expert_idx = item_ct1.get_group(1);
+-    const int i02        = ids_dev[expert_idx];
++    const int32_t * ids_row = (const int32_t *) ((const char *) ids_dev + (size_t) tok_idx * ids_row_stride);
++    const int i02        = ids_row[expert_idx];
+ 
+-    const char * vy = (const char *) vy_base + (size_t) expert_idx * src1_row_stride;
+-    float *      dst = (float *) ((char *) dst_base + (size_t) expert_idx * dst_row_stride);
++    const char * vy = (const char *) vy_base + (size_t) tok_idx * src1_tok_stride + (size_t) expert_idx * src1_row_stride;
++    float *      dst = (float *) ((char *) dst_base + (size_t) tok_idx * dst_tok_stride + (size_t) expert_idx * dst_row_stride);
+ 
+     const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+ 
+@@ -2725,9 +2729,11 @@
+     float * dst_base, const int ncols, const int nrows, const int n_experts_used,
+     const size_t expert_weight_stride, const size_t dst_row_stride,
+     const size_t src1_row_stride,
++    const int n_tokens, const size_t ids_row_stride,
++    const size_t dst_tok_stride, const size_t src1_tok_stride,
+     dpct::queue_ptr stream) {
+     const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+-    const sycl::range<3> block_nums(1, (unsigned) n_experts_used, (unsigned) block_num_y);
++    const sycl::range<3> block_nums((unsigned) n_tokens, (unsigned) n_experts_used, (unsigned) block_num_y);
+     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+     stream->submit([&](sycl::handler & cgh) {
+         cgh.parallel_for(
+@@ -2735,7 +2741,8 @@
+             [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                 mul_mat_vec_q_moe<qk, qi, block_q_t, vdr, vec_dot_q_sycl>(
+                     vx_base, vy, dst_base, ids_dev, ncols, nrows,
+-                    expert_weight_stride, dst_row_stride, src1_row_stride, item);
++                    expert_weight_stride, dst_row_stride, src1_row_stride,
++                    ids_row_stride, dst_tok_stride, src1_tok_stride, item);
+             });
+     });
+ }
+@@ -2796,7 +2803,11 @@
+     size_t             expert_weight_stride,
+     size_t             dst_row_stride,
+     size_t             src1_row_stride,
+-    dpct::queue_ptr    stream) {
++    dpct::queue_ptr    stream,
++    int                n_tokens,
++    size_t             ids_row_stride,
++    size_t             dst_tok_stride,
++    size_t             src1_tok_stride) {
+     if (!ggml_sycl_mul_mat_vec_q_id_supports_type(src0_type)) {
+         return false;
+     }
+@@ -2804,112 +2815,112 @@
+         case GGML_TYPE_Q4_0:
+             launch_mul_mat_vec_q_moe<QK4_0, QI4_0, block_q4_0, VDR_Q4_0_Q8_1_MMVQ, vec_dot_q4_0_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q4_1:
+             launch_mul_mat_vec_q_moe<QK4_1, QI4_1, block_q4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q5_0:
+             launch_mul_mat_vec_q_moe<QK5_0, QI5_0, block_q5_0, VDR_Q5_0_Q8_1_MMVQ, vec_dot_q5_0_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q5_1:
+             launch_mul_mat_vec_q_moe<QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q8_0:
+             launch_mul_mat_vec_q_moe<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q2_0:
+             launch_mul_mat_vec_q_moe<QK2_0, QI2_0, block_q2_0, VDR_Q2_0_Q8_1_MMVQ, vec_dot_q2_0_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q2_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q3_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q4_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q5_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q6_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_MXFP4:
+             launch_mul_mat_vec_q_moe<QK_MXFP4, QI_MXFP4, block_mxfp4, VDR_MXFP4_Q8_1_MMVQ, vec_dot_mxfp4_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_NVFP4:
+             launch_mul_mat_vec_q_moe<QK_NVFP4, QI_NVFP4, block_nvfp4, VDR_NVFP4_Q8_1_MMVQ, vec_dot_nvfp4_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_IQ2_XXS:
+             launch_mul_mat_vec_q_moe<QK_K, QI2_XXS/2, block_iq2_xxs, VDR_IQ2_XXS_Q8_1_MMVQ, vec_dot_iq2_xxs_q8_1_moe>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_IQ2_XS:
+             launch_mul_mat_vec_q_moe<QK_K, QI2_XS/2, block_iq2_xs, VDR_IQ2_XS_Q8_1_MMVQ, vec_dot_iq2_xs_q8_1_moe>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_IQ2_S:
+             launch_mul_mat_vec_q_moe<QK_K, QI2_S/2, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_IQ3_XXS:
+             launch_mul_mat_vec_q_moe<QK_K, QI3_XXS/2, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1_moe>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_IQ3_S:
+             launch_mul_mat_vec_q_moe<QK_K, QI3_S/2, block_iq3_s, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1_adapter>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_IQ1_S:
+             launch_mul_mat_vec_q_moe<QK_K, QI1_S, block_iq1_s, VDR_IQ1_S_Q8_1_MMVQ, vec_dot_iq1_s_q8_1_moe>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_IQ1_M:
+             launch_mul_mat_vec_q_moe<QK_K, QI1_S, block_iq1_m, VDR_IQ1_M_Q8_1_MMVQ, vec_dot_iq1_m_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_IQ4_NL:
+             launch_mul_mat_vec_q_moe<QK4_NL, QI4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_IQ4_XS:
+             launch_mul_mat_vec_q_moe<QK_K, QI4_XS/4, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         default:
+             return false;
+@@ -2926,15 +2937,19 @@
+     const int ncols, const int nrows,
+     const size_t expert_weight_stride, const size_t dst_row_stride,
+     const size_t src1_row_stride,
++    const size_t ids_row_stride, const size_t dst_tok_stride,
++    const size_t src1_tok_stride,
+     const sycl::nd_item<3> & item_ct1) {
+     using block_type   = ggml_sycl_reordered::block_q_t<reorder_vec_dot_q_sycl::gtype>;
+     using block_traits = typename block_type::traits;
+ 
++    const int tok_idx    = item_ct1.get_group(0);
+     const int expert_idx = item_ct1.get_group(1);
+-    const int i02        = ids_dev[expert_idx];
++    const int32_t * ids_row = (const int32_t *) ((const char *) ids_dev + (size_t) tok_idx * ids_row_stride);
++    const int i02        = ids_row[expert_idx];
+ 
+-    const char * vy  = (const char *) vy_base + (size_t) expert_idx * src1_row_stride;
+-    float *      dst = (float *) ((char *) dst_base + (size_t) expert_idx * dst_row_stride);
++    const char * vy  = (const char *) vy_base + (size_t) tok_idx * src1_tok_stride + (size_t) expert_idx * src1_row_stride;
++    float *      dst = (float *) ((char *) dst_base + (size_t) tok_idx * dst_tok_stride + (size_t) expert_idx * dst_row_stride);
+ 
+     const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+     if (row >= nrows) {
+@@ -3004,9 +3019,11 @@
+     float * dst_base, const int ncols, const int nrows, const int n_experts_used,
+     const size_t expert_weight_stride, const size_t dst_row_stride,
+     const size_t src1_row_stride,
++    const int n_tokens, const size_t ids_row_stride,
++    const size_t dst_tok_stride, const size_t src1_tok_stride,
+     dpct::queue_ptr stream) {
+     const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+-    const sycl::range<3> block_nums(1, (unsigned) n_experts_used, (unsigned) block_num_y);
++    const sycl::range<3> block_nums((unsigned) n_tokens, (unsigned) n_experts_used, (unsigned) block_num_y);
+     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+     stream->submit([&](sycl::handler & cgh) {
+         cgh.parallel_for(
+@@ -3014,7 +3031,8 @@
+             [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                 mul_mat_vec_q_moe_reorder<reorder_vec_dot_q_sycl>(
+                     vx_base, vy, dst_base, ids_dev, ncols, nrows,
+-                    expert_weight_stride, dst_row_stride, src1_row_stride, item);
++                    expert_weight_stride, dst_row_stride, src1_row_stride,
++                    ids_row_stride, dst_tok_stride, src1_tok_stride, item);
+             });
+     });
+ }
+@@ -3031,7 +3049,11 @@
+     size_t             expert_weight_stride,
+     size_t             dst_row_stride,
+     size_t             src1_row_stride,
+-    dpct::queue_ptr    stream) {
++    dpct::queue_ptr    stream,
++    int                n_tokens,
++    size_t             ids_row_stride,
++    size_t             dst_tok_stride,
++    size_t             src1_tok_stride) {
+     if (!ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0_type)) {
+         return false;
+     }
+@@ -3039,32 +3061,32 @@
+         case GGML_TYPE_Q8_0:
+             launch_mul_mat_vec_q_moe_reorder<reorder_vec_dot_q_sycl<GGML_TYPE_Q8_0>>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q3_K:
+             launch_mul_mat_vec_q_moe_reorder<reorder_vec_dot_q_sycl<GGML_TYPE_Q3_K>>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q4_K:
+             launch_mul_mat_vec_q_moe_reorder<reorder_vec_dot_q_sycl<GGML_TYPE_Q4_K>>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q5_K:
+             launch_mul_mat_vec_q_moe_reorder<reorder_vec_dot_q_sycl<GGML_TYPE_Q5_K>>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_Q6_K:
+             launch_mul_mat_vec_q_moe_reorder<reorder_vec_dot_q_sycl<GGML_TYPE_Q6_K>>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         case GGML_TYPE_MXFP4:
+             launch_mul_mat_vec_q_moe_reorder<reorder_vec_dot_q_sycl<GGML_TYPE_MXFP4>>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, n_tokens, ids_row_stride, dst_tok_stride, src1_tok_stride, stream);
+             return true;
+         default:
+             return false;
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -125,6 +125,7 @@
+ int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
+ int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
+ int g_ggml_sycl_mmid_sched = GGML_SYCL_MMID_SCHED_DEVICE;
++int g_ggml_sycl_mmid_mmvq_max_n = 1;
+ int g_ggml_sycl_dynamic_precision = GGML_SYCL_DYNAMIC_PRECISION_DEFAULT;
+ int g_ggml_sycl_dynamic_required_precision = GGML_SYCL_DYNAMIC_PRECISION_F32;
+ static const char * ggml_sycl_dynamic_precision_names[] = { "F16", "BF16", "TF32", "F32" };
+@@ -462,6 +463,7 @@
+         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
+         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
+         g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
++        g_ggml_sycl_mmid_mmvq_max_n = std::max(1, ggml_sycl_get_env("GGML_SYCL_MMID_MMVQ_MAX_N", 1));
+         g_ggml_sycl_xmx_gather_shapes = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
+         g_ggml_sycl_dynamic_precision =
+             ggml_sycl_get_env_precision("GGML_SYCL_DYNAMIC_PRECISION", GGML_SYCL_DYNAMIC_PRECISION_DEFAULT);
+@@ -588,6 +590,7 @@
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_OPT: %d\n", g_ggml_sycl_enable_optimize);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_TYPES: %d\n", g_ggml_sycl_xmx_gather_types);
+         GGML_LOG_INFO("  GGML_SYCL_MMID_SCHED: %d\n", g_ggml_sycl_mmid_sched);
++        GGML_LOG_INFO("  GGML_SYCL_MMID_MMVQ_MAX_N: %d\n", g_ggml_sycl_mmid_mmvq_max_n);
+         GGML_LOG_INFO("  GGML_SYCL_MMID_ESIMD: %d\n", g_ggml_sycl_mmid_esimd);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
+         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
+@@ -5638,14 +5641,14 @@
+     const int64_t ne11 = src1->ne[1];
+     const int64_t ne12 = src1->ne[2];
+ 
+-    if (ne12 != 1) return false;
++    if (ne12 < 1 || ne12 > g_ggml_sycl_mmid_mmvq_max_n) return false;
+     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+     if (ne10 != src0->ne[0] || ne10 % QK8_1 != 0) return false;
+     if (!ggml_is_contiguous(src1)) return false;
+ 
+     const int64_t n_ids_per_group = ids->ne[0];
+     if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) return false;
+-    if (ids->ne[1] != 1) return false;
++    if (ids->ne[1] != ne12) return false;
+     if (ne11 != 1 && ne11 != n_ids_per_group) return false;
+ 
+     return true;
+@@ -5667,11 +5670,14 @@
+ 
+     const int64_t ne10 = src1->ne[0];
+     const int64_t ne11 = src1->ne[1];
++    const int64_t ne12 = src1->ne[2];
+     const int64_t n_ids_per_group = ids->ne[0];
+     const queue_ptr stream           = ctx.stream();
+     const int       src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
+     const int       n_experts_used   = (int) n_ids_per_group;
+     const int       nrows            = (int) src0->ne[1];
++    const int       n_tokens         = (int) ne12;
++    const int       total_qrows      = (int) (ne11 * ne12);
+ 
+     // Lazily reorder supported expert weights into a per-expert SoA layout, then run the reorder
+     // GEMV. Placed after the bail checks so a non-dispatchable op does not pay the reorder cost.
+@@ -5681,20 +5687,21 @@
+     const bool use_reorder = src0_extra && src0_extra->optimized_feature.reorder;
+ 
+     ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
+-        (size_t) ne11 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
++        (size_t) total_qrows * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
+     char * src1_ddq = src1_q8_alloc.get();
+     if (use_reorder) {
+         quantize_row_q8_1_sycl<quantize_and_reorder_q8_1_soa>(
+-            (const float *) src1->data, src1_ddq, (int) ne10, (int) ne11,
++            (const float *) src1->data, src1_ddq, (int) ne10, total_qrows,
+             src1_padded_cols, stream);
+     } else {
+         quantize_row_q8_1_sycl<quantize_q8_1>(
+-            (const float *) src1->data, src1_ddq, (int) ne10, (int) ne11,
++            (const float *) src1->data, src1_ddq, (int) ne10, total_qrows,
+             src1_padded_cols, stream);
+     }
+ 
+-    const size_t bytes_per_qrow = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
++    const size_t bytes_per_qrow  = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
+     const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
++    const size_t src1_tok_stride = (size_t) ne11 * bytes_per_qrow;
+ 
+     if (use_reorder) {
+         return ggml_sycl_mul_mat_vec_q_id_reorder(
+@@ -5702,14 +5709,16 @@
+             (float *) dst->data, (int) ne10, nrows, n_experts_used,
+             /*expert_weight_stride=*/ src0->nb[2],
+             /*dst_row_stride=*/ dst->nb[1],
+-            src1_row_stride, stream);
++            src1_row_stride, stream,
++            n_tokens, ids->nb[1], dst->nb[2], src1_tok_stride);
+     }
+     return ggml_sycl_mul_mat_vec_q_id(
+         src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
+         (float *) dst->data, (int) ne10, nrows, n_experts_used,
+         /*expert_weight_stride=*/ src0->nb[2],
+         /*dst_row_stride=*/ dst->nb[1],
+-        src1_row_stride, stream);
++        src1_row_stride, stream,
++        n_tokens, ids->nb[1], dst->nb[2], src1_tok_stride);
+ }
+ 
+ // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
+@@ -5792,7 +5801,7 @@
+     const int64_t n_as = ne02;
+     const int64_t n_ids = ids->ne[0];
+ 
+-    if (ne12 == 1) {
++    if (ne12 <= g_ggml_sycl_mmid_mmvq_max_n) {
+         if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
+             return;
+         }

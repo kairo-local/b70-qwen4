@@ -18,8 +18,9 @@ fi
 git -C "$SRC_DIR" fetch --depth 1 origin "$COMMIT"
 git -C "$SRC_DIR" checkout "$COMMIT"
 
-# Patches 01 + 02 are the recipe. 03 is an optional profiler (off unless GGML_SYCL_OP_PROFILE=1).
-for p in "$REPO_DIR"/patches/0[1-3]-*.patch; do
+# Patches 01 + 02 are the base recipe. 03 is an optional profiler (off unless GGML_SYCL_OP_PROFILE=1).
+# 04 extends fused MoE MMVQ to small batches for speculative decoding (off unless GGML_SYCL_MMID_MMVQ_MAX_N > 1).
+for p in "$REPO_DIR"/patches/0[1-4]-*.patch; do
   git -C "$SRC_DIR" apply --check "$p"
   git -C "$SRC_DIR" apply "$p"
   echo "applied $(basename "$p")"

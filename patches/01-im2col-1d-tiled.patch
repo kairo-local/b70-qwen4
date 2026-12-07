@@ -1,0 +1,113 @@
+diff --git a/ggml/src/ggml-sycl/im2col.cpp b/ggml/src/ggml-sycl/im2col.cpp
+index e666167..7677840 100644
+--- a/ggml/src/ggml-sycl/im2col.cpp
++++ b/ggml/src/ggml-sycl/im2col.cpp
+@@ -54,6 +54,97 @@ static  void im2col_kernel(
+     GGML_UNUSED(KH);
+ }
+ 
++
++// Set to 1 ONLY for the planted-broken-control verification test, then reset to 0.
++#define GGML_SYCL_IM2COL_BROKEN_CONTROL 0
++
++template <typename T>
++static void im2col_1d_tiled_sycl(const float *   x,
++                                 T *             dst,
++                                 int64_t         IW,
++                                 int64_t         OW,
++                                 int64_t         KW,
++                                 int64_t         IC,
++                                 int64_t         N,
++                                 int64_t         IC_IH_IW,
++                                 int64_t         IH_IW,
++                                 int             p0,
++                                 dpct::queue_ptr stream) {
++    constexpr int TILE_IC     = 32;
++    constexpr int TILE_OW     = 32;
++    constexpr int WG_SIZE     = 256;
++    constexpr int SMEM_STRIDE = 49; // >= TILE_OW + 16 - 1 = 47, odd to avoid SLM bank conflicts
++
++    const int64_t IC_KW   = IC * KW;
++    const int64_t grid_ic = (IC + TILE_IC - 1) / TILE_IC;
++    const int64_t grid_ow = (OW + TILE_OW - 1) / TILE_OW;
++    const int64_t grid_n  = N < MAX_GRIDDIM_Z ? N : MAX_GRIDDIM_Z;
++
++    stream->submit([=](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1> smem(sycl::range<1>(TILE_IC * SMEM_STRIDE), cgh);
++        cgh.parallel_for(
++            sycl::nd_range<3>(sycl::range<3>(grid_n, grid_ow, grid_ic * WG_SIZE),
++                              sycl::range<3>(1, 1, WG_SIZE)),
++            [=](sycl::nd_item<3> item) {
++                const int     tid     = item.get_local_id(2);
++                const int64_t ic_base = (int64_t) item.get_group(2) * TILE_IC;
++                const int64_t ow_base = (int64_t) item.get_group(1) * TILE_OW;
++
++                const int64_t ic_rem   = IC - ic_base;
++                const int64_t ic_count = ic_rem < TILE_IC ? ic_rem : TILE_IC;
++                const int64_t ow_rem   = OW - ow_base;
++                const int64_t ow_count = ow_rem < TILE_OW ? ow_rem : TILE_OW;
++                const int64_t tile_w   = ow_count + KW - 1;
++
++                const int load_row = tid >> 5;  // 0..7
++                const int load_col = tid & 31;  // 0..31
++
++                for (int64_t in = item.get_group(0); in < N; in += MAX_GRIDDIM_Z) {
++                    const float * x_n = x + in * IH_IW;
++
++                    // Phase 1: 100% coalesced reads along IW into SLM
++                    for (int64_t r = load_row; r < ic_count; r += 8) {
++                        const float * x_row = x_n + (ic_base + r) * IC_IH_IW;
++                        for (int64_t c = load_col; c < tile_w; c += 32) {
++                            const int64_t iiw = ow_base + c - p0;
++                            float val = (iiw >= 0 && iiw < IW) ? x_row[iiw] : 0.0f;
++#if GGML_SYCL_IM2COL_BROKEN_CONTROL
++                            val += 1.0f;
++#endif
++                            smem[r * SMEM_STRIDE + c] = val;
++                        }
++                    }
++
++                    sycl::group_barrier(item.get_group());
++
++                    // Phase 2: 100% coalesced writes along IC*KW to dst
++                    if (KW == 4 && ic_count == TILE_IC) {
++                        const int ow_off = tid >> 7;   // 0 or 1
++                        const int idx    = tid & 127;  // 0..127
++                        const int ic_l   = idx >> 2;   // 0..31
++                        const int ikw    = idx & 3;    // 0..3
++                        for (int64_t ow_l = ow_off; ow_l < ow_count; ow_l += 2) {
++                            const int64_t dst_off = (in * OW + ow_base + ow_l) * IC_KW + ic_base * 4 + idx;
++                            dst[dst_off] = static_cast<T>(smem[ic_l * SMEM_STRIDE + ow_l + ikw]);
++                        }
++                    } else {
++                        const int64_t ic_kw_count = ic_count * KW;
++                        for (int64_t ow_l = 0; ow_l < ow_count; ++ow_l) {
++                            const int64_t dst_row = (in * OW + ow_base + ow_l) * IC_KW + ic_base * KW;
++                            for (int64_t idx = tid; idx < ic_kw_count; idx += WG_SIZE) {
++                                const int64_t ic_l = idx / KW;
++                                const int64_t ikw  = idx - ic_l * KW;
++                                dst[dst_row + idx] = static_cast<T>(smem[ic_l * SMEM_STRIDE + ow_l + ikw]);
++                            }
++                        }
++                    }
++
++                    sycl::group_barrier(item.get_group());
++                }
++            });
++    });
++}
++
+ // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
+ template <typename T>
+ static void im2col_sycl(const float *   x,
+@@ -75,6 +166,10 @@ static void im2col_sycl(const float *   x,
+                         int             d0,
+                         int             d1,
+                         dpct::queue_ptr stream) {
++    if (KH == 1 && OH == 1 && IH == 1 && s0 == 1 && d0 == 1 && p1 == 0 && KW >= 1 && KW <= 16) {
++        im2col_1d_tiled_sycl<T>(x, dst, IW, OW, KW, IC, N, IC_IH_IW, IH_IW, p0, stream);
++        return;
++    }
+     const int64_t IC_KH_KW = IC * KH * KW;
+     const int64_t num_blocks = (IC_KH_KW + SYCL_IM2COL_BLOCK_SIZE - 1) / SYCL_IM2COL_BLOCK_SIZE;
+     const int64_t N_OH = N * OH;

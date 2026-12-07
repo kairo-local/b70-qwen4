@@ -1,0 +1,43 @@
+diff --git a/ggml/src/ggml-sycl/fused-gemm.cpp b/ggml/src/ggml-sycl/fused-gemm.cpp
+index 89096d5..2b25094 100644
+--- a/ggml/src/ggml-sycl/fused-gemm.cpp
++++ b/ggml/src/ggml-sycl/fused-gemm.cpp
+@@ -10,6 +10,12 @@
+ #include <mutex>
+ #include <set>
+ #include <unordered_map>
++#include <cstdlib>
++
++int g_ggml_sycl_fg_max_n = []() {
++    const char * env = std::getenv("GGML_SYCL_FG_MAX_N");
++    return (env && std::atoi(env) > 0) ? std::atoi(env) : GGML_SYCL_FG_MAX_N;
++}();
+ 
+ namespace mx = sycl::ext::oneapi::experimental::matrix;
+ 
+diff --git a/ggml/src/ggml-sycl/fused-gemm.hpp b/ggml/src/ggml-sycl/fused-gemm.hpp
+index e65e98f..572d79a 100644
+--- a/ggml/src/ggml-sycl/fused-gemm.hpp
++++ b/ggml/src/ggml-sycl/fused-gemm.hpp
+@@ -70,16 +70,18 @@ constexpr bool ggml_sycl_fused_dequant_gemm_type_ok(ggml_type src0_type, int64_t
+     return superblock && QK_K == 256 && K % QK_K == 0;
+ }
+ 
+-constexpr bool ggml_sycl_fused_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t N, int64_t K,
++extern int g_ggml_sycl_fg_max_n;
++
++inline bool ggml_sycl_fused_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t N, int64_t K,
+                                                      int64_t ldd) {
+     return ggml_sycl_fused_dequant_gemm_type_ok(src0_type, K) && M > 0 && N > 0 && K > 0 &&
+-           N <= GGML_SYCL_FG_MAX_N &&
++           N <= g_ggml_sycl_fg_max_n &&
+            M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX && ldd <= INT32_MAX;
+ }
+ 
+ // grouped variant: the per-expert fused kernel is only worth it while each expert is narrow,
+ // so wider average slices are left to the per-expert library GEMM loop
+-constexpr bool ggml_sycl_grouped_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t K,
++inline bool ggml_sycl_grouped_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t K,
+                                                        int64_t total_rows, int64_t n_active, bool unbounded = false) {
+     return ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) && total_rows > 0 &&
+            total_rows <= INT32_MAX && (unbounded || total_rows <= n_active * GGML_SYCL_FG_MAX_N);

@@ -1,0 +1,72 @@
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 6fd2190..d65585c 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -58,6 +58,8 @@
+ #include <sycl/half_type.hpp>
+ 
+ #include "ggml.h"
++#include <map>
++#include <string>
+ #include "ggml-sycl.h"
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+@@ -6773,6 +6775,17 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+     return skip;
+ }
+ 
++static bool g_ggml_sycl_op_profile = getenv("GGML_SYCL_OP_PROFILE") && atoi(getenv("GGML_SYCL_OP_PROFILE"))>0;
++static std::map<std::string,std::pair<double,int>> g_op_profile;
++static void ggml_sycl_op_profile_dump() {
++    fprintf(stderr,"\n=== GGML_SYCL_OP_PROFILE top25 ===\n");
++    double gpusum=0; for(auto&kv:g_op_profile) gpusum+=kv.second.first;
++    fprintf(stderr,"  TOTAL_WALL_WINDOW_MATRIX  gpu_op_sum=%10.2f ms  (wall of the graph + decode measured separately)\n",gpusum);
++    std::vector<std::pair<std::string,std::pair<double,int>>> v(g_op_profile.begin(),g_op_profile.end());
++    std::sort(v.begin(),v.end(),[](auto&a,auto&b){return a.second.first>b.second.first;});
++    for(size_t i=0;i<v.size()&&i<25;i++) fprintf(stderr,"  %-28s %10.2f ms  %6d  %8.3f ms/call  %s\n",v[i].first.c_str(),v[i].second.first,v[i].second.second,(double)v[i].second.first/v[i].second.second,v[i].first.c_str());
++    fprintf(stderr,"=== end profile ===\n");
++}
+ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+     ggml_sycl_conv_window_match conv_window;
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+@@ -6904,7 +6917,30 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+             continue;
+         }
+ 
+-        bool ok = ggml_sycl_compute_forward(*sycl_ctx, node);
++        bool ok;
++        if (g_ggml_sycl_op_profile) {
++            auto & q = dpct::dev_mgr::instance().get_device(sycl_ctx->device).default_queue();
++            q.wait();
++            const char * ty = node->src[0] ? ggml_type_name(node->src[0]->type) : "x";
++            std::string key = std::string(ggml_op_name(node->op))+"_"+ty;
++            if(getenv("GGML_SYCL_OP_PROFILE_SHAPES")) {
++                char sb[128];
++                const ggml_tensor *s0=node->src[0],*s1=node->src[1];
++                long d0=s0? (long)s0->ne[0]:0, d1=s0? (long)s0->ne[1]:0;
++                long s10=s1? (long)s1->ne[0]:0, s11=s1? (long)s1->ne[1]:0;
++                const char * un = (node->op==GGML_OP_UNARY && node->src[0])? ggml_unary_op_name((ggml_unary_op)node->op_params[0]) : "";
++                snprintf(sb,sizeof(sb),"|s0=%ldx%ld|s1=%ldx%ld|u=%s",d0,d1,s10,s11,un);
++                key += sb;
++            }
++            const int64_t t0 = ggml_time_us();
++            ok = ggml_sycl_compute_forward(*sycl_ctx, node);
++            q.wait();
++            const int64_t t1 = ggml_time_us();
++            auto & e = g_op_profile[key];
++            e.first += (double)(t1-t0)/1000.0; e.second++;
++        } else {
++            ok = ggml_sycl_compute_forward(*sycl_ctx, node);
++        }
+         if (!ok) {
+             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+         }
+@@ -7247,6 +7283,8 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
+ #endif
+     {
+         ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
++    if (g_ggml_sycl_op_profile) { ggml_sycl_op_profile_dump(); }
++
+     }
+     return GGML_STATUS_SUCCESS;
+ }
